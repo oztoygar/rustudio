@@ -298,6 +298,12 @@ SetMinutesAfterMidnight as one value.
 cover `Seated` on both sides, seat reuse after removal, and replacing a weld
 without ejecting the new occupant. Touch-to-sit remains player-only.
 
+**Classic Play Solo seating follow-up:** The owning client can clear
+`Humanoid.Sit` as soon as the server seats it. The regression test covers
+both an immediate `OnClientEvent` and a `SeatPart` change callback, verifies
+that the seat is released on both sides, and checks that seating still works
+once the callback is disconnected. This does not change parallel Play.
+
 ### Place A as a game: why Round read nil and no one scored
 
 Diagnosed with probes on both sides (round 13):
