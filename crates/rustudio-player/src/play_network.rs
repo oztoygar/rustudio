@@ -705,6 +705,10 @@ pub(crate) struct Guest {
     physics_ready: bool,
     /// Last steady-state `CharacterState` sent to host (diff-gating).
     last_char_state: Option<wire::CharacterState>,
+    /// Last observed `(client_humanoid, Sit)` on this guest, updated on host
+    /// replication before `rt.dispatch()` and when sending `CharacterControl`
+    /// so same-frame `false -> true -> false` unseats emit `impulse.unseat`.
+    last_guest_sit: Option<(Ref, bool)>,
     /// Last `CameraRelative` (shift-lock / first-person) yaw applied locally on the guest
     /// so the character root stays locked to the client camera at display rate instead of
     /// lagging behind a host round-trip.
@@ -788,6 +792,7 @@ impl Guest {
             bootstrap: None,
             physics_ready: false,
             last_char_state: None,
+            last_guest_sit: None,
             last_camera_yaw: None,
             last_link_sync: None,
             link_hidden: Default::default(),
@@ -1399,6 +1404,7 @@ impl Peer {
                         peer.movers.clear();
                         peer.vehicle_input = ctrl.state.vehicle_input.filter(|(_, tf, sf)| tf.is_finite() && sf.is_finite());
                         s.game.jump |= ctrl.impulse.jump;
+                        s.game.unseat |= ctrl.impulse.unseat;
                         continue;
                     }
                     peer.workspace_gravity = ctrl.state.workspace_gravity.filter(|g| g.is_finite());
@@ -1428,6 +1434,7 @@ impl Peer {
                     }
                     let imp = ctrl.impulse;
                     s.game.jump |= imp.jump;
+                    s.game.unseat |= imp.unseat;
                     if let Some(st) = imp.forced_state {
                         s.game.forced_state = Some(st);
                     }
@@ -1881,9 +1888,26 @@ impl Guest {
                     }
                 }
             }
+            let read_guest_sit = |rt: &rustudio_engine::runtime::Runtime, map: &RepMap| {
+                rt.world_mut().and_then(|w| {
+                    let cd = w.d();
+                    let cp = map.s2c.get(&player).copied()?;
+                    let Variant::Ref(cm) = cd.prop(cp, "Character")? else { return None };
+                    let ch = cd.find_child(cm, "Humanoid")?;
+                    let sit = matches!(cd.prop(ch, "Sit"), Some(Variant::Bool(true)));
+                    Some((ch, sit))
+                })
+            };
+            let guest_sit_before = read_guest_sit(rt, map);
             if !delta.ops.is_empty() {
                 replicate::apply(mirror.unwrap(), rt, map, delta.ops);
                 rt.settle_tool_arrivals();
+            }
+            let guest_sit_after = read_guest_sit(rt, map);
+            if let Some((ch, after)) = guest_sit_after {
+                if guest_sit_before != Some((ch, after)) {
+                    self.last_guest_sit = Some((ch, after));
+                }
             }
             let recv_now = Instant::now();
             if frame.host_time > self.sim_host_time && frame.host_time.is_finite() {
@@ -2662,8 +2686,20 @@ impl Guest {
                     .unwrap_or_default();
                 let req_jump = std::mem::take(&mut s.game.jump);
                 let any_jump = req_jump || prop_jump || (!has_player_module && jump);
+                let unseat = match (char_hum, humanoid.as_ref().map(|h| h.sit)) {
+                    (Some(ch), Some(sit_now)) => {
+                        let was_sit = self.last_guest_sit == Some((ch, true));
+                        self.last_guest_sit = Some((ch, sit_now));
+                        was_sit && !sit_now
+                    }
+                    _ => {
+                        self.last_guest_sit = None;
+                        false
+                    }
+                };
                 let impulse = wire::CharacterImpulse {
                     jump: any_jump,
+                    unseat,
                     forced_state: s.game.forced_state.take(),
                     move_target: s.game.move_target.take().filter(|v| v.is_finite()).map(|v| v.to_array()),
                     sit_on: s.game.sit_on.take().and_then(|r| s.map.c2s.get(&r).copied()),
@@ -4040,6 +4076,154 @@ mod parallel_solo_parity_tests {
         assert!(
             err.contains("V[1.00,1.00]"),
             "VehicleSeat ThrottleFloat/SteerFloat should reach host, got {err} (guest: {guest_seat}, host seat: {host_seat})"
+        );
+    }
+
+    #[test]
+    fn parallel_solo_immediate_guest_unseat_on_remote_and_signal() {
+        let mut pair = LocalSoloPair::new(|doc| {
+            let ws = doc.workspace().unwrap();
+            let rs = doc.find_child(doc.dom.root_ref(), "ReplicatedStorage").unwrap();
+            doc.dom.insert(rs, InstanceBuilder::new("RemoteEvent").with_name("UnseatNow"));
+            doc.dom.insert(
+                ws,
+                InstanceBuilder::new("Seat")
+                    .with_name("TestSeat")
+                    .with_property("Size", Variant::Vector3(rbx_dom_weak::types::Vector3::new(2.0, 1.0, 2.0)))
+                    .with_property("CFrame", Variant::CFrame(rbx_dom_weak::types::CFrame::new(
+                        rbx_dom_weak::types::Vector3::new(0.0, 2.5, 0.0),
+                        rbx_dom_weak::types::Matrix3::identity(),
+                    )))
+                    .with_property("Anchored", Variant::Bool(true))
+                    .with_property("Disabled", Variant::Bool(true)),
+            );
+        });
+        pair.wait_character();
+        let kb = PlayKeyboard::unfocused();
+
+        // Case 1: Guest flips Sit = false inside OnClientEvent fired on the exact frame SeatPart arrives on host.
+        assert_eq!(
+            pair.guest_game.run_luau(
+                Side::Client,
+                r#"
+                    local p = game:GetService("Players").LocalPlayer
+                    _G.remoteConn = game:GetService("ReplicatedStorage").UnseatNow.OnClientEvent:Connect(function()
+                        local h = p.Character:FindFirstChildOfClass("Humanoid")
+                        if h and h.SeatPart == workspace.TestSeat then
+                            h.Sit = false
+                        end
+                    end)
+                "#,
+            ),
+            None
+        );
+        assert_eq!(
+            pair.host.run_luau(
+                Side::Server,
+                r#"
+                    local p = game:GetService("Players"):GetPlayers()[1]
+                    local h = p.Character:FindFirstChildOfClass("Humanoid")
+                    local re = game:GetService("ReplicatedStorage").UnseatNow
+                    local conn
+                    conn = game:GetService("RunService").Heartbeat:Connect(function()
+                        if h.SeatPart == workspace.TestSeat then
+                            conn:Disconnect()
+                            re:FireClient(p)
+                        end
+                    end)
+                    workspace.TestSeat:Sit(h)
+                "#,
+            ),
+            None
+        );
+        for _ in 0..15 {
+            pair.step(&kb);
+        }
+        assert_eq!(
+            pair.host.run_luau(
+                Side::Server,
+                r#"
+                    local h = game:GetService("Players"):GetPlayers()[1].Character:FindFirstChildOfClass("Humanoid")
+                    assert(h.SeatPart == nil, "parallel_solo remote unseat left SeatPart=" .. tostring(h.SeatPart))
+                    assert(not h.Sit, "parallel_solo remote unseat left Sit=true")
+                    assert(workspace.TestSeat.Occupant == nil, "parallel_solo remote unseat left Occupant")
+                    assert(workspace.TestSeat:FindFirstChild("SeatWeld") == nil, "parallel_solo remote unseat left SeatWeld")
+                "#,
+            ),
+            None
+        );
+
+        // Case 2: Guest flips Sit = false synchronously inside GetPropertyChangedSignal("SeatPart").
+        assert_eq!(
+            pair.guest_game.run_luau(
+                Side::Client,
+                r#"
+                    _G.remoteConn:Disconnect()
+                    local h = game:GetService("Players").LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+                    _G.sigConn = h:GetPropertyChangedSignal("SeatPart"):Connect(function()
+                        if h.SeatPart == workspace.TestSeat then
+                            h.Sit = false
+                        end
+                    end)
+                "#,
+            ),
+            None
+        );
+        assert_eq!(
+            pair.host.run_luau(
+                Side::Server,
+                r#"
+                    local h = game:GetService("Players"):GetPlayers()[1].Character:FindFirstChildOfClass("Humanoid")
+                    workspace.TestSeat:Sit(h)
+                "#,
+            ),
+            None
+        );
+        for _ in 0..15 {
+            pair.step(&kb);
+        }
+        assert_eq!(
+            pair.host.run_luau(
+                Side::Server,
+                r#"
+                    local h = game:GetService("Players"):GetPlayers()[1].Character:FindFirstChildOfClass("Humanoid")
+                    assert(h.SeatPart == nil, "parallel_solo signal unseat left SeatPart=" .. tostring(h.SeatPart))
+                    assert(not h.Sit, "parallel_solo signal unseat left Sit=true")
+                    assert(workspace.TestSeat.Occupant == nil, "parallel_solo signal unseat left Occupant")
+                    assert(workspace.TestSeat:FindFirstChild("SeatWeld") == nil, "parallel_solo signal unseat left SeatWeld")
+                "#,
+            ),
+            None
+        );
+
+        // Case 3: Disconnecting listener lets re-seating stay seated normally.
+        assert_eq!(
+            pair.guest_game.run_luau(Side::Client, "_G.sigConn:Disconnect()"),
+            None
+        );
+        assert_eq!(
+            pair.host.run_luau(
+                Side::Server,
+                r#"
+                    local h = game:GetService("Players"):GetPlayers()[1].Character:FindFirstChildOfClass("Humanoid")
+                    workspace.TestSeat:Sit(h)
+                "#,
+            ),
+            None
+        );
+        for _ in 0..15 {
+            pair.step(&kb);
+        }
+        assert_eq!(
+            pair.host.run_luau(
+                Side::Server,
+                r#"
+                    local h = game:GetService("Players"):GetPlayers()[1].Character:FindFirstChildOfClass("Humanoid")
+                    assert(h.SeatPart == workspace.TestSeat and h.Sit, "parallel_solo re-sit should stay seated")
+                    assert(workspace.TestSeat.Occupant == h, "parallel_solo re-sit Occupant expected")
+                "#,
+            ),
+            None
         );
     }
 

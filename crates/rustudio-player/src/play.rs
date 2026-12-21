@@ -5201,13 +5201,17 @@ impl Game {
                 return;
             }
             let player = play.player;
-            self.with_side_physics(Side::Client, |rt, server, map, physics| {
+            let hum = play.character.as_ref().filter(|c| !c.dead).map(|c| c.humanoid);
+            let replicated_sit = self.with_side_physics(Side::Client, |rt, server, map, physics| {
                 map.calls_in_flight = calls;
                 map.destroyed_trees.extend(trees);
                 if !own_moves.is_empty() {
                     let at = skips(0, &ops, server);
                     drop_at(&mut ops, at);
                 }
+                let sit_before = hum
+                    .and_then(|h| map.s2c.get(&h).copied())
+                    .and_then(|ch| rt.world_mut().map(|w| w.d().prop(ch, "Sit").unwrap_or(Variant::Bool(false))));
                 if let Some(server) = server {
                     let had_backlog = map.backlog() > 0;
                     if streaming {
@@ -5229,6 +5233,9 @@ impl Game {
                     }
                     rt.settle_tool_arrivals();
                 }
+                let sit_after = hum
+                    .and_then(|h| map.s2c.get(&h).copied())
+                    .and_then(|ch| rt.world_mut().map(|w| w.d().prop(ch, "Sit").unwrap_or(Variant::Bool(false))));
                 if !control_schemas.is_empty() {
                     rustudio_engine::runtime::domains::world::controls::import_schemas(&rt.lua, &control_schemas, &map.s2c);
                 }
@@ -5236,7 +5243,11 @@ impl Game {
                     let _sc = rustudio_core::bench::scope("rep_dispatch");
                     rt.dispatch();
                 }
+                sit_after.filter(|after| sit_before.as_ref() != Some(after))
             });
+            if let (Some(h), Some(val)) = (hum, replicated_sit.flatten()) {
+                self.note_replicated_owner_sit(h, val);
+            }
             return;
         }
         // Multi-client fan-out: each client receives the same server ops through
@@ -5248,6 +5259,7 @@ impl Game {
             };
             let streaming = play.map.streaming();
             let player = play.player;
+            let hum = play.character.as_ref().filter(|c| !c.dead).map(|c| c.humanoid);
             let mut c_ops = if idx + 1 == client_count {
                 std::mem::take(&mut ops)
             } else {
@@ -5270,13 +5282,16 @@ impl Game {
             if !streaming && c_ops.is_empty() && play.map.backlog() == 0 && control_schemas.is_empty() {
                 continue;
             }
-            self.with_side_physics(Side::Client, |rt, server, map, physics| {
+            let replicated_sit = self.with_side_physics(Side::Client, |rt, server, map, physics| {
                 map.calls_in_flight = calls.clone();
                 map.destroyed_trees.extend(trees.iter().map(|(k, v)| (*k, v.clone())));
                 if !own_moves.is_empty() {
                     let at = skips(idx, &c_ops, server);
                     drop_at(&mut c_ops, at);
                 }
+                let sit_before = hum
+                    .and_then(|h| map.s2c.get(&h).copied())
+                    .and_then(|ch| rt.world_mut().map(|w| w.d().prop(ch, "Sit").unwrap_or(Variant::Bool(false))));
                 if let Some(server) = server {
                     let had_backlog = map.backlog() > 0;
                     if streaming {
@@ -5298,6 +5313,9 @@ impl Game {
                     }
                     rt.settle_tool_arrivals();
                 }
+                let sit_after = hum
+                    .and_then(|h| map.s2c.get(&h).copied())
+                    .and_then(|ch| rt.world_mut().map(|w| w.d().prop(ch, "Sit").unwrap_or(Variant::Bool(false))));
                 if !control_schemas.is_empty() {
                     rustudio_engine::runtime::domains::world::controls::import_schemas(&rt.lua, &control_schemas, &map.s2c);
                 }
@@ -5305,9 +5323,36 @@ impl Game {
                     let _sc = rustudio_core::bench::scope("rep_dispatch");
                     rt.dispatch();
                 }
+                sit_after.filter(|after| sit_before.as_ref() != Some(after))
             });
+            if let (Some(h), Some(val)) = (hum, replicated_sit.flatten()) {
+                self.note_replicated_owner_sit(h, val);
+            }
         }
         self.swap_client(prev_active);
+    }
+
+    /// Record a server-replicated `Humanoid.Sit` change on the owning client's
+    /// baseline before `replicate_owner_props` / `update_seat` poll `cd`, so a
+    /// client that immediately flips `Sit` back (e.g. `Sit = false` inside
+    /// `OnClientEvent` or `GetPropertyChangedSignal("SeatPart")`) is still
+    /// detected as a transition. Skipped for remote `play_peer` guests, whose
+    /// `Sit` comes from network state rather than the host's mirror `cd`.
+    fn note_replicated_owner_sit(&mut self, humanoid: Ref, val: Variant) {
+        let Some(s) = self.play.as_mut() else { return };
+        let has_peer = s
+            .client
+            .as_ref()
+            .and_then(|c| c.world.as_ref())
+            .and_then(|w| w.play_peer.as_deref())
+            .is_some();
+        if has_peer {
+            return;
+        }
+        s.owner_sent.insert((humanoid, "Sit"), val.clone());
+        if let Some(ch) = s.character.as_mut().filter(|c| c.humanoid == humanoid) {
+            ch.client_sit = matches!(val, Variant::Bool(true));
+        }
     }
 
     /// The driver's seat inputs to the server, after the client's scripts
@@ -7663,9 +7708,10 @@ impl Game {
     /// library (`__rs_seat` / `__rs_unseat`) so they replicate and fire
     /// Changed like a script's.
     fn update_seat(&mut self, humanoid: Ref, jump: bool, dt: f32) -> Option<SeatChange> {
-        let (seat, touching, cooldown, root, dead, asked, seat_off, seen) = {
+        let (seat, touching, cooldown, root, dead, asked, client_unseat, seat_off, seen) = {
             let s = self.play.as_mut()?;
             let asked = s.game.sit_on.take();
+            let client_unseat = std::mem::take(&mut s.game.unseat);
             let off = s.game.states_off.contains("Seated");
             let ch = s.character.as_mut()?;
             ch.seat_cooldown = (ch.seat_cooldown - dt).max(0.0);
@@ -7677,6 +7723,7 @@ impl Game {
                 ch.rig.root,
                 ch.dead,
                 asked,
+                client_unseat,
                 off,
                 seen,
             )
@@ -7695,6 +7742,7 @@ impl Game {
             let gone = !held
                 || self.seat_weld_holding(root).map(|(s, _)| s) != Some(seat)
                 || client_stood
+                || client_unseat
                 || matches!(self.doc.prop(humanoid, "Sit"), Some(Variant::Bool(false)));
             if !(jump || gone || dead) {
                 return None;
@@ -14498,6 +14546,136 @@ mod respawn_gui_tests {
                 assert(workspace.Seat.Disabled, "still disabled")
                 assert(hum.SeatPart == workspace.Seat, "SeatPart " .. tostring(hum.SeatPart))
                 assert(workspace.Seat.Occupant == hum, "Occupant " .. tostring(workspace.Seat.Occupant))
+            "#),
+            None
+        );
+    }
+
+    /// A client setting `Humanoid.Sit = false` on the very first frame after
+    /// the server seats it (whether from an immediate RemoteEvent or directly
+    /// inside `GetPropertyChangedSignal("SeatPart")`) must replicate back and
+    /// unseat the server character rather than leaving it stuck seated.
+    #[test]
+    fn client_immediate_unseat_on_remote_and_seat_part_signal() {
+        let mut game = Game::new(None);
+        let ws = game.doc.workspace().unwrap();
+        let rs = game.doc.find_child(game.doc.dom.root_ref(), "ReplicatedStorage").unwrap();
+        game.doc.dom.insert(rs, InstanceBuilder::new("RemoteEvent").with_name("UnseatNow"));
+        for (name, class, size, pos) in [
+            ("Seat", "Seat", (2.0, 1.0, 2.0), (20.0, 1.5, 0.0)),
+            ("Floor", "Part", (200.0, 2.0, 200.0), (0.0, 0.0, 0.0)),
+        ] {
+            let b = InstanceBuilder::new(class)
+                .with_name(name)
+                .with_property("Size", Variant::Vector3(rbx_types::Vector3::new(size.0, size.1, size.2)))
+                .with_property("CFrame", Variant::CFrame(rbx_types::CFrame::new(
+                    rbx_types::Vector3::new(pos.0, pos.1, pos.2),
+                    rbx_types::Matrix3::identity(),
+                )))
+                .with_property("Anchored", Variant::Bool(true));
+            game.doc.dom.insert(ws, if class == "Seat" { b.with_property("Disabled", Variant::Bool(true)) } else { b });
+        }
+        game.start_play_joined();
+        let ctx = egui::Context::default();
+        let tick = |game: &mut Game, n: usize| {
+            for _ in 0..n {
+                game.play_tick(&ctx, 1.0 / 60.0, &mut (), true, false);
+            }
+        };
+        tick(&mut game, 30);
+
+        // Case 1: Client unseats inside OnClientEvent fired on the exact frame SeatPart is assigned.
+        assert_eq!(
+            game.run_luau(Side::Client, r#"
+                local p = game:GetService("Players").LocalPlayer
+                _G.remoteUnseat = game:GetService("ReplicatedStorage").UnseatNow.OnClientEvent:Connect(function()
+                    local h = p.Character:FindFirstChildOfClass("Humanoid")
+                    assert(h.SeatPart == workspace.Seat, "client SeatPart expected before remote unseat")
+                    assert(h.Sit == true, "client Sit expected true before remote unseat")
+                    h.Sit = false
+                end)
+            "#),
+            None
+        );
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                local p = game:GetService("Players"):GetPlayers()[1]
+                local h = p.Character:FindFirstChildOfClass("Humanoid")
+                local re = game:GetService("ReplicatedStorage").UnseatNow
+                local conn
+                conn = game:GetService("RunService").Heartbeat:Connect(function()
+                    if h.SeatPart == workspace.Seat then
+                        conn:Disconnect()
+                        re:FireClient(p)
+                    end
+                end)
+                workspace.Seat:Sit(h)
+            "#),
+            None
+        );
+        tick(&mut game, 10);
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                local h = game:GetService("Players"):GetPlayers()[1].Character.Humanoid
+                assert(h.SeatPart == nil, "remote immediate unseat left SeatPart=" .. tostring(h.SeatPart))
+                assert(not h.Sit, "remote immediate unseat left Sit=true")
+                assert(workspace.Seat.Occupant == nil, "remote immediate unseat left Occupant")
+                assert(workspace.Seat:FindFirstChild("SeatWeld") == nil, "remote immediate unseat left SeatWeld")
+            "#),
+            None
+        );
+
+        // Case 2: Client unseats synchronously inside GetPropertyChangedSignal("SeatPart")
+        // during the same replication dispatch that delivers Sit = true.
+        assert_eq!(
+            game.run_luau(Side::Client, r#"
+                _G.remoteUnseat:Disconnect()
+                local h = game:GetService("Players").LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+                _G.sigUnseat = h:GetPropertyChangedSignal("SeatPart"):Connect(function()
+                    if h.SeatPart == workspace.Seat then
+                        h.Sit = false
+                    end
+                end)
+            "#),
+            None
+        );
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                local h = game:GetService("Players"):GetPlayers()[1].Character.Humanoid
+                workspace.Seat:Sit(h)
+            "#),
+            None
+        );
+        tick(&mut game, 10);
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                local h = game:GetService("Players"):GetPlayers()[1].Character.Humanoid
+                assert(h.SeatPart == nil, "signal immediate unseat left SeatPart=" .. tostring(h.SeatPart))
+                assert(not h.Sit, "signal immediate unseat left Sit=true")
+                assert(workspace.Seat.Occupant == nil, "signal immediate unseat left Occupant")
+                assert(workspace.Seat:FindFirstChild("SeatWeld") == nil, "signal immediate unseat left SeatWeld")
+            "#),
+            None
+        );
+
+        // Case 3: Once the listener disconnects, re-seating stays seated normally.
+        assert_eq!(
+            game.run_luau(Side::Client, "_G.sigUnseat:Disconnect()"),
+            None
+        );
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                local h = game:GetService("Players"):GetPlayers()[1].Character.Humanoid
+                workspace.Seat:Sit(h)
+            "#),
+            None
+        );
+        tick(&mut game, 10);
+        assert_eq!(
+            game.run_luau(Side::Server, r#"
+                local h = game:GetService("Players"):GetPlayers()[1].Character.Humanoid
+                assert(h.SeatPart == workspace.Seat and h.Sit, "re-sit should remain seated")
+                assert(workspace.Seat.Occupant == h, "re-sit Occupant expected")
             "#),
             None
         );

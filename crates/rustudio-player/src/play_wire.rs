@@ -95,6 +95,10 @@ pub(super) struct CharacterState {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub(super) struct CharacterImpulse {
     pub jump: bool,
+    /// Client transitioned `Humanoid.Sit` from `true` to `false` (edge-triggered
+    /// so same-frame or multi-tick-per-host-frame unseats cannot be lost).
+    #[serde(default)]
+    pub unseat: bool,
     pub forced_state: Option<String>,
     pub move_target: Option<[f32; 3]>,
     pub sit_on: Option<Ref>,
@@ -120,6 +124,7 @@ pub(super) struct CharacterImpulse {
 impl CharacterImpulse {
     pub fn is_empty(&self) -> bool {
         !self.jump
+            && !self.unseat
             && self.forced_state.is_none()
             && self.move_target.is_none()
             && self.sit_on.is_none()

@@ -274,6 +274,8 @@ pub struct GameState {
     /// Humanoid:MoveTo target for the player's own character.
     pub move_target: Option<Vec3>,
     pub jump: bool,
+    /// Client transitioned `Humanoid.Sit` from `true` to `false` (edge-triggered).
+    pub unseat: bool,
     /// Humanoid:ChangeState for the player's own character (state name).
     pub forced_state: Option<String>,
     /// Seat:Sit asked for the player's own character (server seat).
